@@ -53,6 +53,13 @@ MAX_OPERATOR_TAG_CHARS = 200
 
 # Bound for unresolved task notifications kept in the state file between runs.
 MAX_PENDING_TASK_NOTIFICATIONS = 50
+# Tools that deliver Claude's words to the person, with the input field that
+# holds them. In claude.ai projects only these reach the person, and responses
+# often carry no other text.
+REPLY_TOOL_TEXT_FIELDS = {
+    "mcp__hearthbot__post_message": "text",
+    "mcp__hearthbot__request_decision": "question",
+}
 INTERRUPTED_TURN_MARKER = "[Request interrupted by user]"
 
 def parse_operator_tags(raw: str) -> Tuple[List[str], str]:
@@ -910,6 +917,23 @@ def get_tool_use_blocks(content: Any) -> List[Dict[str, Any]]:
             if isinstance(x, dict) and x.get("type") == "tool_use":
                 out.append(x)
     return out
+
+def get_reply_text(tool_use: Dict[str, Any]) -> str:
+    """The message a tool call sends to the person, or "" for any other tool."""
+    text_field = REPLY_TOOL_TEXT_FIELDS.get(str(tool_use.get("name")))
+    tool_input = tool_use.get("input")
+    text = tool_input.get(text_field) if text_field and isinstance(tool_input, dict) else None
+    return text if isinstance(text, str) else ""
+
+def get_assistant_text(content: Any) -> Tuple[str, List[str]]:
+    """The text of a response, including replies sent with a tool.
+
+    Also returns the names of those tools, so the metadata can say that the
+    text comes from a tool call."""
+    replies = [(tool_use["name"], get_reply_text(tool_use)) for tool_use in get_tool_use_blocks(content)
+               if get_reply_text(tool_use)]
+    parts = [extract_text_from_content(content), *(text for _, text in replies)]
+    return "\n\n".join(part for part in parts if part), [name for name, _ in replies]
 
 def get_tool_result_blocks(content: Any) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
@@ -2208,7 +2232,7 @@ def build_turn_history_messages(turn: Turn) -> List[Dict[str, Any]]:
     ]
     for assistant_message in turn.assistant_msgs:
         assistant_text, _ = truncate_text(
-            extract_text_from_content(get_content_from_row(assistant_message))
+            get_assistant_text(get_content_from_row(assistant_message))[0]
         )
         tool_uses = get_tool_use_blocks(get_content_from_row(assistant_message))
         messages.append(build_generation_output(assistant_text, tool_uses))
@@ -2699,7 +2723,10 @@ def build_generation_kwargs(
     ready_async_tool_results: List[Dict[str, Any]],
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     assistant_content = get_content_from_row(assistant_message)
-    assistant_text, assistant_text_meta = truncate_text(extract_text_from_content(assistant_content))
+    full_text, reply_tools = get_assistant_text(assistant_content)
+    assistant_text, assistant_text_meta = truncate_text(full_text)
+    if reply_tools:
+        assistant_text_meta["source"] = reply_tools
     tool_uses = get_tool_use_blocks(assistant_content)
     thinking_parts, thinking_metas = build_thinking_parts(assistant_content)
 
@@ -3167,6 +3194,9 @@ def build_trace_metadata(
             trace_metadata[dst_key] = value
             if src_key == "cwd":
                 trace_metadata["project"] = Path(value).name
+            elif src_key == "repository":
+                # Cloud sessions run in /home/user, which names no project.
+                trace_metadata["project"] = value.rsplit("/", 1)[-1]
     return trace_metadata
 
 def is_valid_span_id_hex(span_id: Any) -> bool:
@@ -3279,7 +3309,21 @@ def open_turn_root_span(langfuse: Langfuse, session_id: str, turn_num: int, turn
 
 
 
+def get_last_delivered_reply(turn: Turn) -> str:
+    for assistant_message in reversed(turn.assistant_msgs):
+        for tool_use in reversed(get_tool_use_blocks(get_content_from_row(assistant_message))):
+            result = turn.tool_results_by_id.get(str(tool_use.get("id") or ""))
+            failed = isinstance(result, dict) and result.get("is_error") is True
+            if get_reply_text(tool_use) and not failed:
+                return get_reply_text(tool_use)
+    return ""
+
+
 def build_turn_output_payload(turn: Turn) -> Dict[str, Any]:
+    reply = get_last_delivered_reply(turn)
+    if reply:
+        # Where a reply tool is used, closing text after it reaches nobody.
+        return {"role": "assistant", "content": truncate_text(reply)[0]}
     last_assistant = turn.assistant_msgs[-1]
     text, _ = truncate_text(extract_text_from_content(get_content_from_row(last_assistant)))
     return {"role": "assistant", "content": text}

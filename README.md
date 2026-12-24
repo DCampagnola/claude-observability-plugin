@@ -44,6 +44,12 @@ effort level, the permission mode, and the git repository and branch. The last
 two are left out when Claude worked outside a repository and the session folder
 holds more than one.
 
+In a claude.ai project, Claude answers with a tool instead of plain text. That
+message is used as the text of the LLM call and as the output of the turn. An
+LLM call that only runs other tools has no text.
+
+`project` is the repository name when it is known, and the folder name if not.
+
 A `hook` object in the metadata of the turn and of each tool call keeps the other
 hook fields as JSON, such as the prompt id, attachments, background tasks, tool
 duration and MCP server.

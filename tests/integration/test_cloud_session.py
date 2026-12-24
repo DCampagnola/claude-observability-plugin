@@ -275,3 +275,45 @@ def test_hook_fields_are_kept_as_objects(cloud):
     assert tool.kwargs["metadata"]["hook"] == {"duration_ms": 500, "mcp_server": server}
     assert tool.kwargs["input"] == {"id": 1}
     assert tool.output == {"title": "Bug"}
+
+
+REPLY = "mcp__hearthbot__post_message"
+
+
+def _reply(cloud, tool_use_id, text, *, failed=False):
+    cloud.tool(tool_use_id, REPLY, {"text": text}, "error" if failed else {"message_id": "m"}, failed=failed)
+    cloud.batch((tool_use_id, REPLY, {"text": text}, "ok"))
+
+
+def test_reply_sent_with_a_tool_is_the_output_text(cloud):
+    # In a project, Claude answers with a tool and writes no text of its own.
+    cloud.record("UserPromptSubmit", prompt="hi")
+    cloud.tool("t1", "Bash", {"command": "ls"}, {"stdout": "x"})
+    cloud.batch(("t1", "Bash", {"command": "ls"}, "x"))
+    _reply(cloud, "t2", "Here is the answer")
+    cloud.finish()
+
+    tool_only, reply = cloud.named("LLM Call")
+    assert "content" not in tool_only.kwargs["output"]
+    assert reply.kwargs["output"]["content"] == "Here is the answer"
+    assert reply.kwargs["metadata"]["assistant_text"]["source"] == [REPLY]
+    (root,) = cloud.named("Conversational Turn")
+    assert root.output["content"] == "Here is the answer"
+
+
+def test_turn_output_is_the_last_delivered_reply(cloud):
+    cloud.record("UserPromptSubmit", prompt="hi")
+    _reply(cloud, "t1", "Working on it")
+    _reply(cloud, "t2", "Done")
+    _reply(cloud, "t3", "Never arrived", failed=True)
+    cloud.finish(last_assistant_message="Text nobody sees")
+
+    assert cloud.named("Conversational Turn")[0].output["content"] == "Done"
+
+
+def test_project_is_the_repository_name_when_known(cloud, tmp_path):
+    _git_repo(tmp_path / "user" / "app-clone", "https://github.com/acme/app")
+    cloud.record("UserPromptSubmit", prompt="hi", cwd=str(tmp_path / "user"))
+    cloud.finish(last_assistant_message="a", cwd=str(tmp_path / "user"))
+
+    assert _metadata(cloud)["project"] == "app"
