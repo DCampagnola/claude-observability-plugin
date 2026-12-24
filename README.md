@@ -44,6 +44,10 @@ effort level, the permission mode, and the git repository and branch. The last
 two are left out when Claude worked outside a repository and the session folder
 holds more than one.
 
+A `hook` object in the metadata of the turn and of each tool call keeps the other
+hook fields as JSON, such as the prompt id, attachments, background tasks, tool
+duration and MCP server.
+
 The recorded events stay in `cloud_sessions/` in the state directory. Local
 sessions are not recorded and still use the transcript file.
 

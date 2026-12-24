@@ -254,3 +254,24 @@ def test_repository_inside_the_session_folder_is_used_only_when_unambiguous(clou
     cloud.finish(last_assistant_message="b", cwd=str(home))
     assert "repository" not in _metadata(cloud)
     assert "git_branch" not in _metadata(cloud)
+
+
+def test_hook_fields_are_kept_as_objects(cloud):
+    server = {"name": "linear", "source": "user"}
+    task = {"id": "b1", "type": "shell", "status": "running"}
+    cloud.record("UserPromptSubmit", prompt="go", prompt_id="p1", attachments=[{"type": "image"}])
+    cloud.tool("t1", "mcp__linear__get", {"id": 1}, [{"type": "text", "text": '{"title": "Bug"}'}], mcp_server=server)
+    cloud.batch(("t1", "mcp__linear__get", {"id": 1}, [{"type": "text", "text": '{"title": "Bug"}'}]))
+    cloud.finish(last_assistant_message="ok", background_tasks=[task], session_crons=[],
+                 context_window={"context_window_size": 200000})
+
+    assert _metadata(cloud)["hook"] == {
+        "prompt_id": "p1",
+        "attachments": [{"type": "image"}],
+        "background_tasks": [task],
+        "context_window": {"context_window_size": 200000},
+    }
+    (tool,) = [o for o in cloud.langfuse.observations if o.as_type == "tool"]
+    assert tool.kwargs["metadata"]["hook"] == {"duration_ms": 500, "mcp_server": server}
+    assert tool.kwargs["input"] == {"id": 1}
+    assert tool.output == {"title": "Bug"}

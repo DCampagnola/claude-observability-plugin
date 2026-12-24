@@ -22,11 +22,17 @@ import sys
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 CLOUD_DIR_NAME = "cloud_sessions"
 MISSING_PROMPT_TEXT = "[prompt not recorded]"
 AGENT_TOOLS = ("Agent", "Task")
+# Payload fields copied as they are into the "hook" object of the metadata.
+TURN_FIELDS = (
+    "prompt_id", "session_title", "attachments", "model", "context_window",
+    "stop_hook_active", "background_tasks", "session_crons", "reason",
+)
+TOOL_FIELDS = ("duration_ms", "is_interrupt", "mcp_server", "agent_id", "agent_type")
 MAIN = ""  # Stream key of the main conversation; subagents use their agent_id.
 
 _SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
@@ -143,6 +149,10 @@ def _shift(timestamp: str, milliseconds: Any) -> str:
         return timestamp
 
 
+def _pick(payload: Dict[str, Any], names: Tuple[str, ...]) -> Dict[str, Any]:
+    return {name: payload[name] for name in names if payload.get(name) not in (None, "", [], {})}
+
+
 def _as_content(value: Any) -> Any:
     return value if isinstance(value, (str, list)) else json.dumps(value, ensure_ascii=False)
 
@@ -235,8 +245,10 @@ class TranscriptBuilder:
                 result["is_error"] = True
             # Always set the marker: without it, any result that quotes the
             # launch text of an async agent would hold the turn back.
-            self._add_row(key, "user", done_at, {"content": [result]},
-                          toolUseResult={"isAsync": bool(done.get("is_async"))})
+            extra: Dict[str, Any] = {"toolUseResult": {"isAsync": bool(done.get("is_async"))}}
+            if done.get("fields"):
+                extra["hookFields"] = done["fields"]
+            self._add_row(key, "user", done_at, {"content": [result]}, **extra)
 
     def _flush(self, key: str, at: str, cwd: Any) -> None:
         """Close a response that ended without a PostToolBatch event."""
@@ -268,6 +280,7 @@ class TranscriptBuilder:
             "at": at,
             "duration_ms": payload.get("duration_ms"),
             "is_error": failed,
+            "fields": _pick(payload, TOOL_FIELDS),
             "call": {
                 "tool_name": payload.get("tool_name"),
                 "tool_input": tool_input,
@@ -370,6 +383,9 @@ class TranscriptBuilder:
         ):
             if isinstance(value, str) and value:
                 turn["row"][name] = value
+        fields = _pick(payload, TURN_FIELDS)
+        if fields:
+            turn["row"].setdefault("hookFields", {}).update(fields)
         cwd = payload.get("cwd")
         if isinstance(cwd, str) and cwd:
             if cwd in turn["cwds"]:

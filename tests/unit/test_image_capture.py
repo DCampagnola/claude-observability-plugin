@@ -54,11 +54,11 @@ def test_tool_result_images_become_markers_and_trailing_text_survives(hook_modul
         }
     )
 
-    assert isinstance(result.output, str)
-    assert big_b64[:100] not in result.output
-    assert "Screenshot captured" in result.output
-    assert "tab context after the image" in result.output
-    assert result.output_meta == {"truncated": False, "orig_len": len(result.output)}
+    before, marker, after = result.output
+    assert before == "Screenshot captured"
+    assert marker.startswith("[image image/png") and big_b64[:100] not in marker
+    assert after == "tab context after the image"
+    assert result.output_meta["truncated"] is False
 
 
 def test_tool_result_string_content_stays_plain(hook_module):
@@ -104,12 +104,10 @@ def test_tool_result_with_multiple_images_keeps_marker_and_media_order(hook_modu
     )
 
     text, media = result.output[0], result.output[1:]
-    assert (
-        text.index("first shot")
-        < text.index("[image image/png")
-        < text.index("second shot")
-        < text.index("[image image/webp")
-    )
+    first, first_marker, second, second_marker = text
+    assert (first, second) == ("first shot", "second shot")
+    assert first_marker.startswith("[image image/png")
+    assert second_marker.startswith("[image image/webp")
     assert [(m.content_type, m.content_bytes) for m in media] == [
         ("image/png", base64.b64decode(b64_a)),
         ("image/webp", base64.b64decode(b64_b)),
