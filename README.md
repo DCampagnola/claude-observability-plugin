@@ -40,15 +40,19 @@ less than local ones, because hook payloads do not include it:
   the hooks ran
 
 Their metadata also holds a link to the cloud session, the entrypoint, the
-effort level, the permission mode, and the git repository and branch. The last
-two are left out when Claude worked outside a repository and the session folder
-holds more than one.
+effort level, the permission mode, and the git repository and branch.
+
+When a session has several repositories, `repository` and `git_branch` are those
+of the last one the turn used, judged by the working directory, the file paths and
+the shell commands of its tool calls. They are left out when no tool call shows
+it. `repositories` lists them all.
 
 In a claude.ai project, Claude answers with a tool instead of plain text. That
 message is used as the text of the LLM call and as the output of the turn. An
 LLM call that only runs other tools has no text.
 
-`project` is the repository name when it is known, and the folder name if not.
+`project` is the repository name, or all of the session's repository names joined
+with `+`, such as `api+web`. It is the folder name when there is no repository.
 
 A `hook` object in the metadata of the turn and of each tool call keeps the other
 hook fields as JSON, such as the prompt id, attachments, background tasks, tool
