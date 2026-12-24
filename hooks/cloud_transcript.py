@@ -17,6 +17,7 @@ import contextlib
 import json
 import os
 import re
+import subprocess
 import sys
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -90,6 +91,48 @@ def record_event(state_dir: Path, payload: Dict[str, Any], at: Optional[str] = N
     return True
 
 
+# ----------------- Git -----------------
+def _git(cwd: str, *args: str) -> str:
+    try:
+        result = subprocess.run(
+            ["git", "-C", cwd, *args], capture_output=True, text=True, timeout=2, check=False
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ""
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def _only_child_repo(cwd: str) -> Optional[str]:
+    """Cloud sessions often start in the folder that holds the clones."""
+    try:
+        repos = [entry for entry in Path(cwd).iterdir() if (entry / ".git").exists()]
+    except OSError:
+        return None
+    return str(repos[0]) if len(repos) == 1 else None
+
+
+def get_git_fields(cwds: List[str]) -> Dict[str, str]:
+    """Repository and branch of the last directory used that is in a git repo.
+
+    Falls back to a repo directly inside the last directory, if it is the only
+    one there. With several, any choice would be a guess.
+    """
+    root = next((cwd for cwd in reversed(cwds) if _git(cwd, "rev-parse", "--git-dir")), None)
+    if root is None and cwds:
+        root = _only_child_repo(cwds[-1])
+    if root is None:
+        return {}
+    # Keep only owner/name: a remote URL can contain credentials.
+    remote = re.search(
+        r"([^/:@]+/[^/:@]+?)(?:\.git)?/?$", _git(root, "config", "--get", "remote.origin.url")
+    )
+    fields = {
+        "repository": remote.group(1) if remote else "",
+        "gitBranch": _git(root, "branch", "--show-current"),
+    }
+    return {name: value for name, value in fields.items() if value}
+
+
 # ----------------- Events to transcript rows -----------------
 def _shift(timestamp: str, milliseconds: Any) -> str:
     if not isinstance(milliseconds, (int, float)) or milliseconds <= 0:
@@ -115,6 +158,8 @@ class TranscriptBuilder:
         # Launch details by agent_id.
         self.agents: Dict[str, Dict[str, Any]] = state.setdefault("agents", {})
         self.rows: Dict[str, List[Dict[str, Any]]] = {}
+        # Main-conversation turns started in this run: user row and directories used.
+        self.turns: List[Dict[str, Any]] = []
 
     def stream(self, key: str) -> Dict[str, Any]:
         return self.streams.setdefault(
@@ -135,6 +180,8 @@ class TranscriptBuilder:
         extra = {"cwd": cwd} if isinstance(cwd, str) and cwd else {}
         self._add_row(key, "user", at, {"content": prompt}, **extra)
         self.stream(key).update(started=True, last_text="")
+        if key == MAIN:
+            self.turns.append({"row": self.rows[key][-1], "cwds": []})
 
     def _ensure_started(self, key: str, at: str, cwd: Any) -> None:
         # Rows before the first user row are ignored downstream, so a session
@@ -309,6 +356,26 @@ class TranscriptBuilder:
         elif event in ("Stop", "SessionEnd") and key == MAIN:
             self._finish(key, at, payload)
 
+        if key == MAIN and self.turns:
+            self._describe_turn(self.turns[-1], payload)
+
+    @staticmethod
+    def _describe_turn(turn: Dict[str, Any], payload: Dict[str, Any]) -> None:
+        """Keep the turn's latest settings on its user row, where the trace
+        metadata is read from. The prompt event does not carry all of them."""
+        effort = payload.get("effort")
+        for name, value in (
+            ("effort", effort.get("level") if isinstance(effort, dict) else None),
+            ("permissionMode", payload.get("permission_mode")),
+        ):
+            if isinstance(value, str) and value:
+                turn["row"][name] = value
+        cwd = payload.get("cwd")
+        if isinstance(cwd, str) and cwd:
+            if cwd in turn["cwds"]:
+                turn["cwds"].remove(cwd)
+            turn["cwds"].append(cwd)
+
     def add_all(self, events: List[Dict[str, Any]]) -> None:
         events = [event for event in events if isinstance(event.get("payload"), dict)]
         # A foreground agent runs before its launch is reported as done, and
@@ -331,6 +398,8 @@ class TranscriptBuilder:
         for event in events:
             self.add(event.get("at") or now_iso(), event["payload"])
         self._notify_finished_agents()
+        for turn in self.turns:
+            turn["row"].update(get_git_fields(turn["cwds"]))
 
 
 def build_transcript(state_dir: Path, payload: Dict[str, Any]) -> Optional[Path]:

@@ -3084,7 +3084,13 @@ def build_trace_metadata(
             trace_metadata["entrypoint"] = entrypoint
     # Transcript rows carry the project dir and git branch so traces from
     # different projects/worktrees are distinguishable in Langfuse.
-    for src_key, dst_key in (("cwd", "cwd"), ("gitBranch", "git_branch")):
+    for src_key, dst_key in (
+        ("cwd", "cwd"),
+        ("gitBranch", "git_branch"),
+        ("repository", "repository"),
+        ("effort", "effort"),
+        ("permissionMode", "permission_mode"),
+    ):
         value = turn.user_msg.get(src_key)
         if isinstance(value, str) and value:
             trace_metadata[dst_key] = value

@@ -211,3 +211,46 @@ def test_registered_command_records_only_in_configured_cloud_sessions(tmp_path, 
     assert (result.returncode, result.stdout) == (0, "")
     events = tmp_path / cloud_transcript.CLOUD_DIR_NAME / SESSION / "events.jsonl"
     assert events.exists() is recorded
+
+
+def _git_repo(path, remote):
+    path.mkdir(parents=True)
+    for args in (["init", "-q", "-b", "feat/x"], ["remote", "add", "origin", remote]):
+        subprocess.run(["git", "-C", str(path), *args], check=True)
+    return str(path)
+
+
+def _metadata(cloud):
+    return cloud.named("Conversational Turn")[-1].kwargs["metadata"]
+
+
+def test_turn_settings_and_repository_are_in_the_metadata(cloud, tmp_path):
+    repo = _git_repo(tmp_path / "work" / "app", "https://user:s3cret@github.com/acme/app.git")
+    home = str(tmp_path / "work")
+    _git_repo(tmp_path / "work" / "other", "https://github.com/acme/other")
+
+    cloud.record("UserPromptSubmit", prompt="go", permission_mode="auto", cwd=home)
+    cloud.tool("t1", "Bash", {"command": "ls"}, "x", cwd=repo)
+    # Back in a folder that is not a repo: the one used during the turn counts.
+    cloud.finish(last_assistant_message="done", effort={"level": "high"}, permission_mode="plan", cwd=home)
+
+    metadata = _metadata(cloud)
+    assert metadata["repository"] == "acme/app"
+    assert metadata["git_branch"] == "feat/x"
+    assert metadata["effort"] == "high"
+    assert metadata["permission_mode"] == "plan"
+    assert "s3cret" not in json.dumps([o.kwargs for o in cloud.langfuse.observations], default=str)
+
+
+def test_repository_inside_the_session_folder_is_used_only_when_unambiguous(cloud, tmp_path):
+    home = tmp_path / "home"
+    _git_repo(home / "app", "git@github.com:acme/app.git")
+    cloud.record("UserPromptSubmit", prompt="one", cwd=str(home))
+    cloud.finish(last_assistant_message="a", cwd=str(home))
+    assert _metadata(cloud)["repository"] == "acme/app"
+
+    _git_repo(home / "other", "https://github.com/acme/other")
+    cloud.record("UserPromptSubmit", prompt="two", cwd=str(home))
+    cloud.finish(last_assistant_message="b", cwd=str(home))
+    assert "repository" not in _metadata(cloud)
+    assert "git_branch" not in _metadata(cloud)

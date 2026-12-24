@@ -39,6 +39,11 @@ less than local ones, because hook payloads do not include it:
 - the text of a response and its tool calls are one generation, timed by when
   the hooks ran
 
+Their metadata also holds a link to the cloud session, the entrypoint, the
+effort level, the permission mode, and the git repository and branch. The last
+two are left out when Claude worked outside a repository and the session folder
+holds more than one.
+
 The recorded events stay in `cloud_sessions/` in the state directory. Local
 sessions are not recorded and still use the transcript file.
 
