@@ -22,6 +22,26 @@ Restart Claude Code after installing, so that it loads the hook.
 Tracing covers the `claude` CLI and the desktop app in **Code** mode. Claude
 Desktop **Chat** mode runs no Claude Code hooks and is not traced.
 
+## Cloud Sessions
+
+In Claude Code cloud sessions (claude.ai/code and projects), hooks get an empty
+`transcript_path` and there is no transcript file to read. The plugin then
+records the payloads of the other hook events during the turn and builds the
+trace from them. This needs no setup besides the Langfuse credentials, which you
+can set as environment variables of the cloud environment. The environment's
+network policy must allow your Langfuse host.
+
+These traces carry `transcript_source: hook-events` in their metadata, and hold
+less than local ones, because hook payloads do not include it:
+
+- no token usage, so no exact cost
+- no thinking blocks, system prompt, or pasted images
+- the text of a response and its tool calls are one generation, timed by when
+  the hooks ran
+
+The recorded events stay in `cloud_sessions/` in the state directory. Local
+sessions are not recorded and still use the transcript file.
+
 ## Prerequisites
 
 The plugin needs [uv](https://docs.astral.sh/uv/) on `PATH`. The hook runs as a

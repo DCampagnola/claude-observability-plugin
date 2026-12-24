@@ -26,6 +26,8 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from cloud_transcript import CLOUD_DIR_NAME, build_transcript
+
 
 # ----------------- Configuration -----------------
 def _opt(name: str) -> str:
@@ -432,6 +434,16 @@ def extract_session_id_and_transcript_path(payload: Dict[str, Any]) -> Tuple[Opt
 
 def get_session_id_and_transcript_path(payload: Dict[str, Any]) -> Optional[Tuple[str, Path]]:
     session_id, transcript_path = extract_session_id_and_transcript_path(payload)
+
+    if session_id and not transcript_path:
+        # Cloud sessions have no transcript file. Build one from the payloads
+        # that cloud_transcript.py recorded during the turn.
+        try:
+            transcript_path = build_transcript(STATE_DIR, payload)
+        except Exception as e:
+            info(f"building the transcript from hook events failed ({type(e).__name__}: {e})")
+        if transcript_path:
+            debug(f"No transcript_path in hook payload; using recorded hook events: {transcript_path}")
 
     if not session_id or not transcript_path:
         # No structured payload; fail open (do not guess).
@@ -3058,6 +3070,18 @@ def build_trace_metadata(
         "user_text": user_text_meta,
         "assistant_message_count": len(turn.assistant_msgs),
     }
+    if transcript_path.parent.parent.name == CLOUD_DIR_NAME:
+        # Hook events carry no token usage or thinking. Mark these traces so
+        # that missing cost is not read as zero cost.
+        trace_metadata["transcript_source"] = "hook-events"
+    remote_session_id = os.environ.get("CLAUDE_CODE_REMOTE_SESSION_ID")
+    if remote_session_id:
+        # claude.ai knows the session by this id, not by the hook's session_id.
+        url_id = "session_" + remote_session_id.removeprefix("cse_").removeprefix("session_")
+        trace_metadata["cloud_session_url"] = f"https://claude.ai/code/{url_id}"
+        entrypoint = os.environ.get("CLAUDE_CODE_ENTRYPOINT")
+        if entrypoint:
+            trace_metadata["entrypoint"] = entrypoint
     # Transcript rows carry the project dir and git branch so traces from
     # different projects/worktrees are distinguishable in Langfuse.
     for src_key, dst_key in (("cwd", "cwd"), ("gitBranch", "git_branch")):
