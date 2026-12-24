@@ -26,6 +26,8 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from cloud_transcript import CLOUD_DIR_NAME, build_transcript
+
 
 # ----------------- Configuration -----------------
 def _opt(name: str) -> str:
@@ -433,6 +435,16 @@ def extract_session_id_and_transcript_path(payload: Dict[str, Any]) -> Tuple[Opt
 def get_session_id_and_transcript_path(payload: Dict[str, Any]) -> Optional[Tuple[str, Path]]:
     session_id, transcript_path = extract_session_id_and_transcript_path(payload)
 
+    if session_id and not transcript_path:
+        # Cloud sessions have no transcript file. Build one from the payloads
+        # that cloud_transcript.py recorded during the turn.
+        try:
+            transcript_path = build_transcript(STATE_DIR, payload)
+        except Exception as e:
+            info(f"building the transcript from hook events failed ({type(e).__name__}: {e})")
+        if transcript_path:
+            debug(f"No transcript_path in hook payload; using recorded hook events: {transcript_path}")
+
     if not session_id or not transcript_path:
         # No structured payload; fail open (do not guess).
         debug("Missing session_id or transcript_path from hook payload; exiting.")
@@ -796,6 +808,66 @@ def truncate_text(s: str, max_chars: int = MAX_CHARS) -> Tuple[str, Dict[str, An
         return s, {"truncated": False, "orig_len": orig_len}
     head = s[:max_chars]
     return head, {"truncated": True, "orig_len": orig_len, "kept_len": len(head), "sha256": hashlib.sha256(s.encode("utf-8")).hexdigest()}
+
+def parse_json_text(text: str) -> Any:
+    """Return the object or array a text holds, or the text itself.
+
+    Many tools, MCP ones above all, return JSON as text. Kept as text it shows
+    up in Langfuse as one long escaped string. Scalars such as "42" stay text.
+    """
+    if text.lstrip()[:1] not in ("{", "["):
+        return text
+    try:
+        return json.loads(text)
+    except (ValueError, RecursionError):
+        return text
+
+def truncate_json(value: Any, max_chars: int = MAX_CHARS) -> Tuple[Any, Dict[str, Any]]:
+    """Like truncate_text, but keeps a cut value valid JSON.
+
+    Long strings lose their tail and long lists and objects their last
+    entries, each with a marker in place of what was dropped.
+    """
+    if isinstance(value, str):
+        return truncate_text(value, max_chars)
+    serialized = json.dumps(value, ensure_ascii=False)
+    if len(serialized) <= max_chars:
+        return value, {"truncated": False, "orig_len": len(serialized)}
+    left = max_chars
+
+    def cut(node: Any) -> Any:
+        nonlocal left
+        if isinstance(node, str):
+            kept = node[:max(left, 0)]
+            left -= len(kept) + 2
+            dropped = len(node) - len(kept)
+            return f"{kept}... [{dropped} more chars]" if dropped else node
+        if isinstance(node, dict):
+            kept_items: Dict[str, Any] = {}
+            for index, (key, item) in enumerate(node.items()):
+                if left <= 0:
+                    kept_items["..."] = f"[{len(node) - index} more keys]"
+                    break
+                left -= len(str(key)) + 4
+                kept_items[key] = cut(item)
+            return kept_items
+        if isinstance(node, list):
+            kept_list: List[Any] = []
+            for index, item in enumerate(node):
+                if left <= 0:
+                    kept_list.append(f"... [{len(node) - index} more items]")
+                    break
+                left -= 2
+                kept_list.append(cut(item))
+            return kept_list
+        left -= len(str(node))
+        return node
+
+    return cut(value), {
+        "truncated": True,
+        "orig_len": len(serialized),
+        "sha256": hashlib.sha256(serialized.encode("utf-8")).hexdigest(),
+    }
 
 def build_status_message(value: Any, fallback: str) -> str:
     """Render content as an observation status message."""
@@ -1277,6 +1349,8 @@ def add_tool_result_row(row: Dict[str, Any], state: TurnAssemblyState) -> bool:
             }
             if isinstance(tool_result_block.get("is_error"), bool):
                 tool_result_entry["is_error"] = tool_result_block["is_error"]
+            if isinstance(row.get("hookFields"), dict):
+                tool_result_entry["hook_fields"] = row["hookFields"]
             if is_async_launch is not None:
                 tool_result_entry["is_async_launch"] = is_async_launch
             if workflow_launch_marker is not None:
@@ -2225,13 +2299,16 @@ def get_tool_input_for_observation(tool_use: Dict[str, Any]) -> Tuple[Any, Optio
     return tool_input_raw, None
 
 def render_tool_result_content(raw: Any) -> Tuple[Any, Optional[Dict[str, Any]]]:
-    """Serialize a tool_result content value for an observation payload.
+    """Prepare a tool_result content value for an observation payload.
 
-    Image blocks become text markers before json.dumps, so base64 cannot
-    use up the truncation budget or hide the text blocks around it. With
-    capture on, the media follows the truncated text in a list."""
+    JSON stays structured so Langfuse can show it as a tree: text that holds
+    JSON is parsed, and text blocks are replaced by what they hold.
+
+    Image blocks become text markers first, so base64 cannot use up the
+    truncation budget or hide the text blocks around it. With capture on, the
+    media follows the rendered content in a list."""
     if isinstance(raw, str):
-        return truncate_text(raw)
+        return truncate_json(parse_json_text(raw))
     media: List[Any] = []
     if isinstance(raw, list):
         rendered_blocks: List[Any] = []
@@ -2240,14 +2317,16 @@ def render_tool_result_content(raw: Any) -> Tuple[Any, Optional[Dict[str, Any]]]
                 media_object = media_from_image_block(block)
                 if media_object is not None:
                     media.append(media_object)
-                rendered_blocks.append({"type": "text", "text": describe_image_block(block)})
+                rendered_blocks.append(describe_image_block(block))
+            elif isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                rendered_blocks.append(parse_json_text(block["text"]))
             else:
                 rendered_blocks.append(block)
-        raw = rendered_blocks
-    text, meta = truncate_text(json.dumps(raw, ensure_ascii=False))
+        raw = rendered_blocks[0] if len(rendered_blocks) == 1 else rendered_blocks
+    output, meta = truncate_json(raw)
     if media:
-        return [text, *media], meta
-    return text, meta
+        return [output, *media], meta
+    return output, meta
 
 def get_tool_result_for_observation(tool_result_entry: Any) -> ToolResultForObservation:
     if not isinstance(tool_result_entry, dict):
@@ -2387,6 +2466,8 @@ def emit_single_tool_observation(
         if workflow_agent_transcripts_by_run_id and workflow_run_id
         else []
     )
+    if isinstance(tool_result_entry, dict) and tool_result_entry.get("hook_fields"):
+        tool_metadata["hook"], _ = truncate_json(tool_result_entry["hook_fields"])
     if workflow_run_id:
         tool_metadata["workflow_run_id"] = workflow_run_id
         if workflow_name:
@@ -3058,9 +3139,29 @@ def build_trace_metadata(
         "user_text": user_text_meta,
         "assistant_message_count": len(turn.assistant_msgs),
     }
+    if transcript_path.parent.parent.name == CLOUD_DIR_NAME:
+        # Hook events carry no token usage or thinking. Mark these traces so
+        # that missing cost is not read as zero cost.
+        trace_metadata["transcript_source"] = "hook-events"
+        if turn.user_msg.get("hookFields"):
+            trace_metadata["hook"], _ = truncate_json(turn.user_msg["hookFields"])
+    remote_session_id = os.environ.get("CLAUDE_CODE_REMOTE_SESSION_ID")
+    if remote_session_id:
+        # claude.ai knows the session by this id, not by the hook's session_id.
+        url_id = "session_" + remote_session_id.removeprefix("cse_").removeprefix("session_")
+        trace_metadata["cloud_session_url"] = f"https://claude.ai/code/{url_id}"
+        entrypoint = os.environ.get("CLAUDE_CODE_ENTRYPOINT")
+        if entrypoint:
+            trace_metadata["entrypoint"] = entrypoint
     # Transcript rows carry the project dir and git branch so traces from
     # different projects/worktrees are distinguishable in Langfuse.
-    for src_key, dst_key in (("cwd", "cwd"), ("gitBranch", "git_branch")):
+    for src_key, dst_key in (
+        ("cwd", "cwd"),
+        ("gitBranch", "git_branch"),
+        ("repository", "repository"),
+        ("effort", "effort"),
+        ("permissionMode", "permission_mode"),
+    ):
         value = turn.user_msg.get(src_key)
         if isinstance(value, str) and value:
             trace_metadata[dst_key] = value
