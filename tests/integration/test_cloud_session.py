@@ -242,18 +242,72 @@ def test_turn_settings_and_repository_are_in_the_metadata(cloud, tmp_path):
     assert "s3cret" not in json.dumps([o.kwargs for o in cloud.langfuse.observations], default=str)
 
 
+def _two_repos(tmp_path):
+    home = tmp_path / "home"
+    app = _git_repo(home / "app", "https://user:s3cret@github.com/acme/app.git")
+    lib = _git_repo(home / "lib-clone", "git@github.com:acme/lib.git")
+    subprocess.run(["git", "-C", lib, "switch", "-q", "-c", "fix/y"], check=True)
+    return str(home), app, lib
+
+
 def test_repository_inside_the_session_folder_is_used_only_when_unambiguous(cloud, tmp_path):
     home = tmp_path / "home"
     _git_repo(home / "app", "git@github.com:acme/app.git")
     cloud.record("UserPromptSubmit", prompt="one", cwd=str(home))
     cloud.finish(last_assistant_message="a", cwd=str(home))
     assert _metadata(cloud)["repository"] == "acme/app"
+    assert "repositories" not in _metadata(cloud)
 
+    # A repository added during the session: no way to tell which one is meant.
     _git_repo(home / "other", "https://github.com/acme/other")
     cloud.record("UserPromptSubmit", prompt="two", cwd=str(home))
     cloud.finish(last_assistant_message="b", cwd=str(home))
-    assert "repository" not in _metadata(cloud)
-    assert "git_branch" not in _metadata(cloud)
+    metadata = _metadata(cloud)
+    assert "repository" not in metadata
+    assert "git_branch" not in metadata
+    assert metadata["project"] == "app+other"
+    assert metadata["repositories"] == ["acme/app", "acme/other"]
+
+
+@pytest.mark.parametrize(
+    ("tool", "tool_input"),
+    [
+        ("Edit", {"file_path": "{lib}/src/new/a.py"}),
+        ("Bash", {"command": "git -C {app} log; cd {lib} && make"}),
+    ],
+)
+def test_turn_repository_is_the_last_one_a_tool_touched(cloud, tmp_path, tool, tool_input):
+    home, app, lib = _two_repos(tmp_path)
+    tool_input = {key: value.format(app=app, lib=lib) for key, value in tool_input.items()}
+    cloud.record("UserPromptSubmit", prompt="go", cwd=home)
+    cloud.tool("t1", "Read", {"file_path": f"{app}/README.md"}, "x", cwd=home)
+    cloud.tool("t2", tool, tool_input, "x", cwd=home)
+    # Neither a similar folder name nor text that quotes a path is a use of it.
+    cloud.tool("t3", "Bash", {"command": f"ls {app}-old"}, "x", cwd=home)
+    cloud.tool("t4", REPLY, {"text": f"See {app}/README.md"}, "x", cwd=home)
+    cloud.finish(last_assistant_message="done", cwd=home)
+
+    metadata = _metadata(cloud)
+    assert (metadata["repository"], metadata["git_branch"]) == ("acme/lib", "fix/y")
+    assert metadata["project"] == "app+lib"
+    assert metadata["repositories"] == ["acme/app", "acme/lib"]
+    assert "s3cret" not in json.dumps(metadata, default=str)
+
+
+def test_project_stays_the_same_when_claude_moves_into_one_repository(cloud, tmp_path):
+    home, app, lib = _two_repos(tmp_path)
+    cloud.record("UserPromptSubmit", prompt="one", cwd=home)
+    cloud.tool("t1", "Bash", {"command": "cd app"}, "", cwd=app)
+    cloud.finish(last_assistant_message="a", cwd=app)
+    # The next turn starts inside app, and edits a file of the other one.
+    cloud.record("UserPromptSubmit", prompt="two", cwd=app)
+    cloud.tool("t2", "Edit", {"file_path": f"{lib}/a.py"}, "x", cwd=app)
+    cloud.finish(last_assistant_message="b", cwd=app)
+
+    first, second = [turn.kwargs["metadata"] for turn in cloud.named("Conversational Turn")]
+    assert first["project"] == second["project"] == "app+lib"
+    assert first["repository"] == "acme/app"
+    assert second["repository"] == "acme/lib"
 
 
 def test_hook_fields_are_kept_as_objects(cloud):

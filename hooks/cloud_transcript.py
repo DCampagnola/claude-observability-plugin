@@ -32,6 +32,8 @@ TURN_FIELDS = (
     "prompt_id", "session_title", "attachments", "model", "context_window",
     "stop_hook_active", "background_tasks", "session_crons", "reason",
 )
+# Tool inputs that show which repository a call worked in.
+PATH_INPUTS = ("file_path", "notebook_path", "path", "command")
 TOOL_FIELDS = ("duration_ms", "is_interrupt", "mcp_server", "agent_id", "agent_type")
 MAIN = ""  # Stream key of the main conversation; subagents use their agent_id.
 
@@ -108,33 +110,60 @@ def _git(cwd: str, *args: str) -> str:
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
-def _only_child_repo(cwd: str) -> Optional[str]:
-    """Cloud sessions often start in the folder that holds the clones."""
-    try:
-        repos = [entry for entry in Path(cwd).iterdir() if (entry / ".git").exists()]
-    except OSError:
-        return None
-    return str(repos[0]) if len(repos) == 1 else None
+def find_session_repos(session_dir: str) -> List[str]:
+    """The repo the session started in, or the clones directly inside its folder.
 
-
-def get_git_fields(cwds: List[str]) -> Dict[str, str]:
-    """Repository and branch of the last directory used that is in a git repo.
-
-    Falls back to a repo directly inside the last directory, if it is the only
-    one there. With several, any choice would be a guess.
+    Cloud sessions with several repositories start in the folder that holds them.
     """
-    root = next((cwd for cwd in reversed(cwds) if _git(cwd, "rev-parse", "--git-dir")), None)
-    if root is None and cwds:
-        root = _only_child_repo(cwds[-1])
-    if root is None:
-        return {}
+    root = _git(session_dir, "rev-parse", "--show-toplevel")
+    if root:
+        return [root]
+    try:
+        return sorted(str(entry) for entry in Path(session_dir).iterdir() if (entry / ".git").exists())
+    except OSError:
+        return []
+
+
+def _remote_name(repo: str) -> str:
     # Keep only owner/name: a remote URL can contain credentials.
     remote = re.search(
-        r"([^/:@]+/[^/:@]+?)(?:\.git)?/?$", _git(root, "config", "--get", "remote.origin.url")
+        r"([^/:@]+/[^/:@]+?)(?:\.git)?/?$", _git(repo, "config", "--get", "remote.origin.url")
     )
+    return remote.group(1) if remote else ""
+
+
+def _last_mentioned(text: str, repos: List[str]) -> Optional[str]:
+    """The repo whose path comes last in a file path or shell command."""
+    last = {
+        repo: max((match.start() for match in re.finditer(re.escape(repo) + r"(?![\w.-])", text)), default=-1)
+        for repo in repos
+    }
+    best = max(repos, key=lambda repo: last[repo], default=None)
+    return best if best is not None and last[best] >= 0 else None
+
+
+def get_git_fields(used: List[Tuple[str, str]], session_dir: str) -> Dict[str, Any]:
+    """Repository and branch the turn used last, and all repos of the session.
+
+    `used` holds ("dir", working directory) and ("text", tool input) in order of
+    use. When none of them is in a repo, the session's only repo is taken. With
+    several, any choice would be a guess.
+    """
+    repos = find_session_repos(session_dir) if session_dir else []
+    root = None
+    for kind, value in dict.fromkeys(reversed(used)):
+        if kind == "text":
+            root = _last_mentioned(value, repos)
+        elif _git(value, "rev-parse", "--git-dir"):
+            root = value
+        if root:
+            break
+    if root is None and len(repos) == 1:
+        root = repos[0]
     fields = {
-        "repository": remote.group(1) if remote else "",
-        "gitBranch": _git(root, "branch", "--show-current"),
+        "repositories": list(dict.fromkeys(_remote_name(repo) or Path(repo).name for repo in repos)),
+        "repository": _remote_name(root) if root else "",
+        "gitBranch": _git(root, "branch", "--show-current") if root else "",
     }
     return {name: value for name, value in fields.items() if value}
 
@@ -162,13 +191,14 @@ class TranscriptBuilder:
 
     def __init__(self, session_id: str, state: Dict[str, Any]):
         self.session_id = session_id
+        self.state = state
         self.streams: Dict[str, Dict[str, Any]] = state.setdefault("streams", {})
         # Finished tool calls by tool_use_id, until their batch is reported.
         self.tools: Dict[str, Dict[str, Any]] = state.setdefault("tools", {})
         # Launch details by agent_id.
         self.agents: Dict[str, Dict[str, Any]] = state.setdefault("agents", {})
         self.rows: Dict[str, List[Dict[str, Any]]] = {}
-        # Main-conversation turns started in this run: user row and directories used.
+        # Main-conversation turns started in this run: user row and places used.
         self.turns: List[Dict[str, Any]] = []
 
     def stream(self, key: str) -> Dict[str, Any]:
@@ -191,7 +221,7 @@ class TranscriptBuilder:
         self._add_row(key, "user", at, {"content": prompt}, **extra)
         self.stream(key).update(started=True, last_text="")
         if key == MAIN:
-            self.turns.append({"row": self.rows[key][-1], "cwds": []})
+            self.turns.append({"row": self.rows[key][-1], "used": [], "cwd": None})
 
     def _ensure_started(self, key: str, at: str, cwd: Any) -> None:
         # Rows before the first user row are ignored downstream, so a session
@@ -369,6 +399,9 @@ class TranscriptBuilder:
         elif event in ("Stop", "SessionEnd") and key == MAIN:
             self._finish(key, at, payload)
 
+        if isinstance(cwd, str) and cwd:
+            # Where the session started: Claude can move into one of the repos.
+            self.state.setdefault("session_dir", cwd)
         if key == MAIN and self.turns:
             self._describe_turn(self.turns[-1], payload)
 
@@ -386,11 +419,18 @@ class TranscriptBuilder:
         fields = _pick(payload, TURN_FIELDS)
         if fields:
             turn["row"].setdefault("hookFields", {}).update(fields)
+        tool_done = payload.get("hook_event_name") in ("PostToolUse", "PostToolUseFailure")
         cwd = payload.get("cwd")
         if isinstance(cwd, str) and cwd:
-            if cwd in turn["cwds"]:
-                turn["cwds"].remove(cwd)
-            turn["cwds"].append(cwd)
+            # Every event has a cwd, but only a shell command works in it.
+            if cwd != turn["cwd"] or (tool_done and payload.get("tool_name") == "Bash"):
+                turn["used"].append(("dir", cwd))
+            turn["cwd"] = cwd
+        tool_input = payload.get("tool_input")
+        if tool_done and isinstance(tool_input, dict):
+            turn["used"].extend(
+                ("text", tool_input[name]) for name in PATH_INPUTS if isinstance(tool_input.get(name), str)
+            )
 
     def add_all(self, events: List[Dict[str, Any]]) -> None:
         events = [event for event in events if isinstance(event.get("payload"), dict)]
@@ -415,7 +455,7 @@ class TranscriptBuilder:
             self.add(event.get("at") or now_iso(), event["payload"])
         self._notify_finished_agents()
         for turn in self.turns:
-            turn["row"].update(get_git_fields(turn["cwds"]))
+            turn["row"].update(get_git_fields(turn["used"], self.state.get("session_dir", "")))
 
 
 def build_transcript(state_dir: Path, payload: Dict[str, Any]) -> Optional[Path]:

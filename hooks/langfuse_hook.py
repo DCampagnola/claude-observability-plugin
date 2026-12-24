@@ -3197,6 +3197,12 @@ def build_trace_metadata(
             elif src_key == "repository":
                 # Cloud sessions run in /home/user, which names no project.
                 trace_metadata["project"] = value.rsplit("/", 1)[-1]
+    repositories = turn.user_msg.get("repositories")
+    if isinstance(repositories, list) and repositories:
+        # All of the session's repos, so that its turns share one project.
+        trace_metadata["project"] = "+".join(name.rsplit("/", 1)[-1] for name in repositories)
+        if len(repositories) > 1:
+            trace_metadata["repositories"] = repositories
     return trace_metadata
 
 def is_valid_span_id_hex(span_id: Any) -> bool:
