@@ -250,3 +250,31 @@ def test_only_the_turn_root_span_is_marked_as_root(
     # Children explicitly opt out of the SDK's app-root auto-marking, so the
     # events view never lists them as root observations.
     assert all(o._otel_span.attributes.get("langfuse.internal.is_app_root") is False for o in children)
+
+
+def test_run_started_by_a_routine_is_traced_at_the_first_stop(
+    hook_module, tmp_path, fake_langfuse, isolated_hook_state
+):
+    # Agents started by a routine often have this one prompt and no other.
+    def row(row_type, uuid, second, **fields):
+        return {"type": row_type, "uuid": uuid, "timestamp": f"2026-12-27T22:27:{second:02d}.000Z", **fields}
+
+    transcript = tmp_path / "session-routine.jsonl"
+    transcript.write_text("".join(json.dumps(r) + "\n" for r in [
+        row("user", "u1", 0,
+            origin={"kind": "task-notification", "subkind": "scheduled-trigger", "fireReason": "api"},
+            message={"role": "user", "content": "Work on ticket ENG-1"}),
+        row("assistant", "a1", 5, message={
+            "id": "m1", "role": "assistant", "model": "claude-opus-5-6",
+            "content": [{"type": "text", "text": "Opened the pull request."}],
+            "usage": {"input_tokens": 2, "output_tokens": 7},
+        }),
+    ]), encoding="utf-8")
+    config = hook_module.LangfuseConfig("public", "secret", "https://example.test", None)
+
+    hook_module.emit_new_turns_from_transcript(fake_langfuse, config, "session-routine", transcript)
+
+    (root,) = [o for o in fake_langfuse.observations if o.name == "Conversational Turn"]
+    assert root.kwargs["input"]["content"] == "Work on ticket ENG-1"
+    (call,) = [o for o in fake_langfuse.observations if o.name == "LLM Call"]
+    assert call.kwargs["usage_details"]["output"] == 7
