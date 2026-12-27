@@ -1052,7 +1052,8 @@ def _extract_xml_tag_value(text: str, tag: str) -> Optional[str]:
 def is_task_notification_row(row: Dict[str, Any]) -> bool:
     origin = row.get("origin")
     if isinstance(origin, dict) and origin.get("kind") == "task-notification":
-        return True
+        # A routine's prompt shares the kind, but it opens a turn of its own.
+        return origin.get("subkind") != "scheduled-trigger"
 
     notification_text = extract_text_from_content(get_content_from_row(row)).lstrip()
     return notification_text.startswith("<task-notification>")

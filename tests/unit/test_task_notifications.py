@@ -16,6 +16,18 @@ def test_task_notification_detection_supports_queue_and_origin_rows(hook_module)
     assert hook_module.is_task_notification_row(origin_row)
 
 
+def test_scheduled_trigger_prompt_is_not_a_task_notification(hook_module):
+    # A routine's prompt has the same origin kind as a background-task event,
+    # but it opens a turn like a prompt someone typed.
+    row = {
+        "type": "user",
+        "origin": {"kind": "task-notification", "subkind": "scheduled-trigger", "fireReason": "api"},
+        "message": {"role": "user", "content": "Work on ticket ENG-1"},
+    }
+
+    assert not hook_module.is_task_notification_row(row)
+
+
 def test_task_notification_extracts_tool_use_id_task_id_and_result(hook_module):
     row = {
         "type": "user",
